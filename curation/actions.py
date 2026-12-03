@@ -91,6 +91,49 @@ def submit_case_read(db: Session, data_dir, run: LabelRun, user: User, case_id: 
     return submit_read(db, c, user, decision, gov, case_proposal(gov, get_run_data(data_dir, run), c)).status
 
 
+def bulk_accept(db: Session, data_dir, run: LabelRun, user: User, families: list[str] | None = None,
+                dry_run: bool = False) -> dict:
+    """Accept, under this cardiologist's (or lead's) own initials, every proposal in their queue that can be accepted
+    as proposed. Proposals that cannot (an event with no documented criterion) stay open for an individual decision.
+    Each read is recorded as an assisted, bulk-accepted read; the release report says so."""
+    from .adjudication import AdjudicationError, proposals_on, queue_for, submit_read
+    if user.role not in ("cardiologist", "lead_cardiologist"):
+        raise ActionError("Only cardiologists read cases")
+    gov = governance.load(data_dir)
+    if not proposals_on(gov):
+        raise ActionError("Proposals are off (governance adjudication.proposals): nothing to accept")
+    rd = get_run_data(data_dir, run)
+    q = queue_for(db, run.id, user)
+    items = q["open"] + q["disagreements"]
+    if families:
+        items = [x for x in items if x["family"] in families or (x["type"] == "annotation" and "imaging" in families)]
+    tally: dict = {}
+    out = {"user": user.username, "dry_run": dry_run, "accepted": 0, "needs_your_decision": 0, "errors": 0, "by_outcome": tally}
+    for x in items:
+        c = db.get(Case, x["case_id"])
+        prop = case_proposal(gov, rd, c)
+        key = "report values" if c.case_type == "annotation" else f"{c.family}: {prop['decision']['outcome']}"
+        t = tally.setdefault(key, {"accepted": 0, "needs_your_decision": 0})
+        if not prop["acceptable"]:
+            t["needs_your_decision"] += 1
+            out["needs_your_decision"] += 1
+            continue
+        if not dry_run:
+            try:
+                submit_read(db, c, user, prop["decision"], gov, prop, bulk=True)
+            except AdjudicationError:
+                db.rollback()
+                out["errors"] += 1
+                continue
+        t["accepted"] += 1
+        out["accepted"] += 1
+    if not dry_run:
+        log_event(db, user.username, "adjudication.bulk_accept", run.id,
+                  {k: out[k] for k in ("accepted", "needs_your_decision", "errors")} | {"families": families})
+        db.commit()
+    return out
+
+
 def case_proposal(gov: dict, rd, case: Case, packet: dict | None = None) -> dict | None:
     """The proposed read for a case when governance adjudication.proposals is on (assisted reads), else None."""
     from .adjudication import propose_annotation, propose_event, proposals_on

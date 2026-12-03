@@ -210,7 +210,8 @@ def _require_audited(db: Session, case: Case) -> None:
         raise AdjudicationError(p)
 
 
-def submit_read(db: Session, case: Case, user: User, decision: dict, gov: dict, proposal: dict | None = None) -> Case:
+def submit_read(db: Session, case: Case, user: User, decision: dict, gov: dict, proposal: dict | None = None,
+                bulk: bool = False) -> Case:
     _require_audited(db, case)
     if case.status == "final":
         raise AdjudicationError("This case is already final.")
@@ -230,14 +231,48 @@ def submit_read(db: Session, case: Case, user: User, decision: dict, gov: dict, 
     mine.decision = validate_decision(case, decision)
     if proposal is not None:            # assisted read: keep what was proposed and whether the reader took it
         accepted = _same(case, mine.decision, proposal["decision"])
-        mine.decision = {**mine.decision, "assisted": {"proposal": proposal["decision"], "accepted": accepted}}
+        mine.decision = {**mine.decision, "assisted": {"proposal": proposal["decision"], "accepted": accepted,
+                                                       **({"bulk": True} if bulk else {})}}
     mine.submitted_at = utcnow()
     log_event(db, user.username, f"adjudication.read_{mine.kind}", case.id,
-              {"family": case.family, **({"assisted": True, "accepted_proposal": mine.decision["assisted"]["accepted"]} if proposal else {})})
+              {"family": case.family, **({"assisted": True, "accepted_proposal": mine.decision["assisted"]["accepted"]} if proposal else {}),
+               **({"bulk": True} if bulk else {})})
     db.flush()
     _update_status(db, case, gov, user.username)
     db.commit()
     return case
+
+
+def reassign(db: Session, run_id: str, src: User, dst: User, actor: str, retire: bool = False) -> dict:
+    """Move src's unsubmitted independent reads in this label run to dst (e.g. a placeholder reader replaced by the
+    real cardiologist). Submitted reads stay with whoever made them. A double-read case on which dst already has a
+    read becomes a single-read case (one person cannot be both readers)."""
+    if dst.role not in ("cardiologist", "lead_cardiologist") or not dst.active:
+        raise AdjudicationError(f"{dst.username} is not an active cardiologist")
+    if src.id == dst.id:
+        raise AdjudicationError("Choose two different users")
+    rows = db.execute(select(Read, Case).join(Case, Case.id == Read.case_id).where(
+        Case.label_run_id == run_id, Read.reader_id == src.id, Read.kind == "independent", Read.submitted_at.is_(None))).all()
+    moved = single = 0
+    for r, c in rows:
+        if db.scalar(select(Read.id).where(Read.case_id == c.id, Read.reader_id == dst.id)):
+            db.delete(r)
+            c.reads_required = 1
+            single += 1
+            db.flush()
+            _update_status(db, c, {}, actor) if c.case_type == "event" else None
+        else:
+            r.reader_id = dst.id
+            moved += 1
+    kept = db.scalar(select(func.count()).select_from(Read).join(Case, Case.id == Read.case_id).where(
+        Case.label_run_id == run_id, Read.reader_id == src.id, Read.submitted_at.is_not(None)))
+    out = {"from": src.username, "to": dst.username, "moved": moved, "made_single_read": single, "submitted_reads_kept": int(kept or 0)}
+    if retire:          # frees the reader seat; their submitted reads stay in the record under their initials
+        src.active = False
+        out["retired"] = src.username
+    log_event(db, actor, "adjudication.reassigned", run_id, out)
+    db.commit()
+    return out
 
 
 def queue_for(db: Session, run_id: str, user: User) -> dict:
@@ -386,6 +421,8 @@ def metrics(db: Session, run_id: str, labels: pd.DataFrame | None = None, annota
             "disagreement": sum(c.status == "disagreement" for c in fc),
             "lead_resolved": sum(1 for c in finals if c.final.get("method") == "lead_adjudication"),
             "assisted_reads": sum(1 for c in fc for r in reads.get(c.id, []) if r.submitted_at and "assisted" in (r.decision or {})),
+            "bulk_accepted": sum(1 for c in fc for r in reads.get(c.id, []) if r.submitted_at
+                                 and (r.decision or {}).get("assisted", {}).get("bulk")),
             "proposal_accept_rate": _accept_rate([r for c in fc for r in reads.get(c.id, []) if r.submitted_at]),
             "double_reads": len(a), "kappa": cohen_kappa(a, b), "raw_agreement": (sum(x == y for x, y in zip(a, b)) / len(a)) if a else None,
             "ppv_auto_confirmed": conf["event"] / nc if nc else None, "ppv_ci": wilson(conf["event"], nc),
@@ -416,6 +453,8 @@ def metrics(db: Session, run_id: str, labels: pd.DataFrame | None = None, annota
                                   "weighting": "inverse sampling probability"}
     out["annotation"]["cases"] = len(ann)
     out["annotation"]["final"] = sum(c.status == "final" for c in ann)
+    out["annotation"]["bulk_accepted"] = sum(1 for c in ann for r in reads.get(c.id, []) if r.submitted_at
+                                             and (r.decision or {}).get("assisted", {}).get("bulk"))
     out["totals"] = {"cases": len(cases), "final": sum(c.status == "final" for c in cases),
                      "open": sum(c.status == "open" for c in cases), "disagreement": sum(c.status == "disagreement" for c in cases)}
     return out
