@@ -310,6 +310,17 @@ def require_audit(db: Session, run: LabelRun, data_dir=None) -> AuditReport:
 
 
 # ------------------------------------------------------------------ data cache
+def _ts(v) -> pd.Timestamp:
+    """Time-zone-naive timestamp (BigQuery TIMESTAMP columns arrive as UTC-aware, dates as naive)."""
+    t = pd.Timestamp(v)
+    return t.tz_convert(None) if t.tzinfo is not None else t
+
+
+def _ts_series(s: pd.Series) -> pd.Series:
+    s = pd.to_datetime(s)
+    return s.dt.tz_convert(None) if getattr(s.dt, "tz", None) is not None else s
+
+
 def _clean(v):
     if isinstance(v, (np.integer,)):
         return int(v)
@@ -383,7 +394,7 @@ class _RunData:
     # ---- event packet (BLINDED: no auto label, probability, votes or stratum)
     def event_packet(self, candidate_id: str) -> dict:
         c = self.by_id.loc[candidate_id]
-        fam, pid, d = c["family"], c["person_id"], pd.Timestamp(c["event_date"])
+        fam, pid, d = c["family"], c["person_id"], _ts(c["event_date"])
         f = self.features.loc[pid]
         age = _clean(f.get("age"))
         w = DISPLAY_WINDOW[fam]
@@ -393,10 +404,12 @@ class _RunData:
         ev = self._person_evidence(pid)
         enc = []
         if codes is not None:
-            sub = codes[(codes["event_date"] >= lo) & (codes["event_date"] <= hi)]
+            cd = _ts_series(codes["event_date"])
+            sub = codes[(cd >= lo) & (cd <= hi)]
             from training.codesets import INPATIENT_ED_VISITS, PRIMARY_STATUS
             vt = {9201: "Inpatient", 9203: "Emergency", 262: "ED → Inpatient", 9202: "Outpatient"}
             for r in sub.to_dict("records"):
+                r["event_date"] = _ts(r["event_date"])
                 prim = r["condition_status_concept_id"] in PRIMARY_STATUS or int(_clean(r.get("primary_native")) or 0) == 1
                 enc.append({"date": r["event_date"].date().isoformat(), "day": (r["event_date"] - d).days, "code": r["code"],
                             "visit": vt.get(r["visit_concept_id"], "Other"),
@@ -414,18 +427,18 @@ class _RunData:
                 lim = next((m if f.get("sex") == "male" else fm for lo, hi, m, fm in NT_PROBNP_REF if lo <= a_ev <= hi), None)
                 if lim is not None:
                     flag, ref = ("H" if x["value_n"] > lim else "N"), lim
-            labs.append({"time": pd.Timestamp(x["measured_at"]).isoformat(timespec="minutes"),
-                         "day": (pd.Timestamp(x["measured_at"]).normalize() - d).days, "analyte": x["analyte"],
+            labs.append({"time": _ts(x["measured_at"]).isoformat(timespec="minutes"),
+                         "day": (_ts(x["measured_at"]).normalize() - d).days, "analyte": x["analyte"],
                          "value": _clean(x["value"]), "unit": x["unit"], "ref_high": ref, "flag": flag})
-        procs = [{"date": pd.Timestamp(x["procedure_date"]).date().isoformat(), "day": (pd.Timestamp(x["procedure_date"]) - d).days,
+        procs = [{"date": _ts(x["procedure_date"]).date().isoformat(), "day": (_ts(x["procedure_date"]) - d).days,
                   "category": x["category"], "code": x["code"]} for x in ev.procs_for(pid, d, (min(w[0], -30) if fam == "af" else w[0], w[1]))]
         keys = labeling.MENTION_KEYS[fam]
         notes_w = (w[0], 30) if fam == "hf" else w
         notes = []
         for x in labeling._window(self._person_notes(pid), d, notes_w):
             txt = x["note_text"] or ""
-            notes.append({"note_id": str(x["note_id"]), "date": pd.Timestamp(x["note_date"]).date().isoformat(),
-                          "day": (pd.Timestamp(x["note_date"]) - d).days, "title": x.get("note_title") or "Note",
+            notes.append({"note_id": str(x["note_id"]), "date": _ts(x["note_date"]).date().isoformat(),
+                          "day": (_ts(x["note_date"]) - d).days, "title": x.get("note_title") or "Note",
                           "excerpts": highlight_segments(txt, keys), "text": txt})
         dd = _clean(f.get("death_days"))
         death_day = None if dd is None else int(dd - c["days_from_index"])

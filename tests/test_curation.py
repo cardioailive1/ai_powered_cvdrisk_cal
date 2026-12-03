@@ -410,3 +410,24 @@ def test_ecg_native_sql():
     sql = render_native_sql("p.native", "p.omop", cfg)["14_ecg_event"]
     assert "p.native.FACT_ECG" in sql and "ECG_INTERPRET_FULL_TEXT" in sql and "GROUP BY t.person_id, x.ECG_FPK" in sql
     assert "p.native.DIM_PATIENT" in sql and "ECG_DTM" in sql
+
+
+def test_event_packet_with_utc_timestamps(env, tmp_path):
+    """MCP BigQuery TIMESTAMP columns arrive UTC-aware; the case packet must not mix them with naive dates."""
+    import shutil
+    from curation.runs import get_run_data
+    from curation.store import Case
+    d = tmp_path / "tz"
+    shutil.copytree(env["dir"], d)
+    for f, c in [("evidence_labs", "measured_at"), ("evidence_procedures", "procedure_date"), ("candidate_codes", "event_date")]:
+        p = d / "raw" / f"{f}.parquet"
+        df = pd.read_parquet(p)
+        df[c] = pd.to_datetime(df[c]).dt.tz_localize("UTC")
+        df.to_parquet(p)
+    with open_store(d)() as db:
+        run = current(db)
+        run.path = str(d / Path(run.path).relative_to(env["dir"])) if str(run.path).startswith(str(env["dir"])) else run.path
+        rd = get_run_data(str(d), run)
+        ids = [c.ref_id for c in db.query(Case).filter(Case.case_type == "event").limit(200)]
+        packets = [rd.event_packet(i) for i in ids]
+    assert any(p["labs"] for p in packets)
