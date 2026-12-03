@@ -237,6 +237,46 @@ def test_notebook_workbench(env):
         governance.save(d, cfg)
 
 
+def test_reassign_and_bulk_accept(env):
+    """A placeholder reader's open cases move to the real cardiologist, who accepts every acceptable proposal in one
+    step under their own initials; unacceptable proposals stay open; reads are marked bulk."""
+    from curation import actions
+    from curation.adjudication import queue_for, reassign
+    from curation.store import Read
+    d = env["dir"]
+    cfg = governance.load(d)
+    cfg["adjudication"]["proposals"] = True
+    governance.save(d, cfg)
+    try:
+        with env["S"]() as db:
+            run = current(db)
+            db.add(User(username="TM", role="cardiologist", password_hash=hash_password(PW)))
+            db.commit()
+            tm, card2, ds = (db.query(User).filter_by(username=n).one() for n in ("TM", "card2", "ds1"))
+            before = len(queue_for(db, run.id, card2)["open"])
+            with pytest.raises(Exception):
+                reassign(db, run.id, card2, ds, "ds1")                                 # not a cardiologist
+            r = reassign(db, run.id, card2, tm, "ds1", retire=True)
+            assert r["retired"] == "card2" and not card2.active
+            assert r["moved"] + r["made_single_read"] == before and not queue_for(db, run.id, card2)["open"]
+            with pytest.raises(actions.ActionError):
+                actions.bulk_accept(db, d, run, ds)                                    # data scientists cannot read
+            fam = next(x["family"] for x in queue_for(db, run.id, tm)["open"] if x["type"] == "event")
+            prev = actions.bulk_accept(db, d, run, tm, [fam], dry_run=True)
+            n_open = len(queue_for(db, run.id, tm)["open"])
+            assert prev["accepted"] > 0 and len(queue_for(db, run.id, tm)["open"]) == n_open    # preview records nothing
+            res = actions.bulk_accept(db, d, run, tm, [fam])
+            assert res["accepted"] == prev["accepted"] and res["errors"] == 0
+            left = [x for x in queue_for(db, run.id, tm)["open"] if x["family"] == fam]
+            assert len(left) == res["needs_your_decision"]
+            mine = db.query(Read).filter(Read.reader_id == tm.id, Read.submitted_at.isnot(None)).all()
+            assert len(mine) == res["accepted"] and all(x.decision["assisted"]["bulk"] for x in mine)
+            assert actions.run_metrics(db, d, run)["families"][fam]["bulk_accepted"] == res["accepted"]
+    finally:
+        cfg["adjudication"]["proposals"] = False
+        governance.save(d, cfg)
+
+
 def test_gates_signoff_release(env):
     c, h, d = env["c"], env["h"], env["dir"]
     with env["S"]() as db:
@@ -261,6 +301,7 @@ def test_gates_signoff_release(env):
     import json
     meta = json.loads((rel / "release.json").read_text())
     assert meta["simulated_adjudication"] and meta["synthetic_data"] and len(meta["approvals"]) == 3
+    assert meta["bulk_accepted_reads"] > 0 and "Bulk-accepted reads" in (rel / "RELEASE_REPORT.md").read_text()
 
 
 def test_audit_log_tamper_detected(env):

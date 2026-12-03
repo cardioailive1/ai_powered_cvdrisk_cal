@@ -237,6 +237,31 @@ def cmd_approve(a):
     print(json.dumps(res or {"recorded": True}, indent=2))
 
 
+def cmd_reassign(a):
+    from .adjudication import reassign
+    db = _db(a.data_dir)
+    run, u = _run(db), _login(db, a.as_user)
+    if u.role not in ("data_scientist", "admin"):
+        sys.exit("Only a data scientist or admin can reassign cases")
+    get = lambda n: db.scalar(select(User).where(User.username == n.upper())) or sys.exit(f"No user {n!r}")  # noqa: E731
+    print(json.dumps(reassign(db, run.id, get(a.src), get(a.dst), u.username, retire=a.retire), indent=2))
+
+
+def cmd_accept_proposals(a):
+    db = _db(a.data_dir)
+    run, u = _run(db), _login(db, a.as_user)
+    fams = [f.strip() for f in a.family.split(",")] if a.family else None
+    r = actions.bulk_accept(db, a.data_dir, run, u, fams, dry_run=a.dry_run)
+    print(f"{'PREVIEW (nothing recorded)' if a.dry_run else 'Recorded'} for {u.username} ({u.role.replace('_', ' ')}):")
+    print(f"  {'Group':28} {'accepted':>9} {'needs you':>10}")
+    for k, v in sorted(r["by_outcome"].items()):
+        print(f"  {k:28} {v['accepted']:>9} {v['needs_your_decision']:>10}")
+    print(f"  {'TOTAL':28} {r['accepted']:>9} {r['needs_your_decision']:>10}" + (f"   ({r['errors']} errors)" if r["errors"] else ""))
+    if r["needs_your_decision"]:
+        print(f"\n{r['needs_your_decision']} cases need an individual decision (proposed event with no documented criterion): "
+              f"open them with Workbench(\"data\", \"{u.username}\") in the notebook.")
+
+
 def cmd_waive(a):
     db = _db(a.data_dir)
     actions.waive_gate(db, a.data_dir, _run(db), _login(db, a.as_user), a.gate, a.justification)
@@ -388,6 +413,17 @@ def main():
     p.add_argument("--decision", default="approve", choices=["approve", "reject"])
     p.add_argument("--comment")
     p.set_defaults(fn=cmd_approve)
+    p = sub.add_parser("reassign", help="move a reader's open cases to another cardiologist")
+    p.add_argument("--as", dest="as_user", required=True)
+    p.add_argument("--from", dest="src", required=True)
+    p.add_argument("--to", dest="dst", required=True)
+    p.add_argument("--retire", action="store_true", help="deactivate the old reader afterwards (frees their seat)")
+    p.set_defaults(fn=cmd_reassign)
+    p = sub.add_parser("accept-proposals", help="a cardiologist or the lead accepts every acceptable proposal in their own queue")
+    p.add_argument("--as", dest="as_user", required=True)
+    p.add_argument("--family", help="only these outcomes, comma-separated (e.g. ami,stroke; imaging = report checks)")
+    p.add_argument("--dry-run", action="store_true", help="show what would be accepted; record nothing")
+    p.set_defaults(fn=cmd_accept_proposals)
     p = sub.add_parser("waive")
     p.add_argument("--as", dest="as_user", required=True)
     p.add_argument("--gate", required=True)

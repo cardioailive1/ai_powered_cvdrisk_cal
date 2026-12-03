@@ -235,6 +235,13 @@ Each case is assigned to readers.
 - for each case, choose event / not an event / cannot determine, then subtype, date and the criteria met;
 - report-value checks: confirm or correct the LVEF / calcium values.
 
+**7.2a One-step acceptance (optional).** A cardiologist can accept every acceptable proposal in their own queue in one command, under their own initials:
+```bash
+python -m curation.pipeline --data-dir data accept-proposals --as <initials> --dry-run   # preview per outcome
+python -m curation.pipeline --data-dir data accept-proposals --as <initials>             # record
+```
+Proposals that can't be accepted as they stand (a proposed event with no documented criterion) stay open for an individual decision in the workbench. Each read is marked *bulk-accepted*, and the release report says that for those cases the adjudicated label equals the auto-label, so PPV / NPV / κ on them are not independent validation. To replace a placeholder reader, a data scientist moves their open cases: `reassign --as <ds> --from AB --to TM --retire` (submitted reads stay under the original initials; `--retire` frees the seat). With a single cardiologist there are no double reads, so the lead must waive the κ gates with a justification.
+
 **7.3 Lead cardiologist** works through **Disagreements** (notebook: `Workbench("data", "<lead initials>")` lists them first). These are cases where the two readers disagreed; the CL sees both reads and decides.
 
 **7.4 DS monitors** progress daily:

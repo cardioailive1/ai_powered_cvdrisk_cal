@@ -132,6 +132,8 @@ def build_release(db: Session, data_dir, run: LabelRun, user: User) -> Release:
         "adjudication": {"families": {f: {k: v for k, v in x.items() if k != "strata"} for f, x in m["families"].items()},
                          "annotation": m["annotation"], "totals": m["totals"]},
         "assisted_reads": any(x.get("assisted_reads") for x in m["families"].values()),
+        "bulk_accepted_reads": sum(x.get("bulk_accepted", 0) for x in m["families"].values())
+                               + m["annotation"].get("bulk_accepted", 0),
         "authenticated_sign_ins": bool(gov.get("auth", {}).get("passwords", False)),
         "event_label_sources": {k: int(v) for k, v in src.items()}, "endpoint_counts": counts, "implausible_values_cleared": cleaned,
         "n_patients": int(len(ds)),
@@ -162,6 +164,11 @@ def release_markdown(s: dict) -> str:
         L += ["> **Assisted reads.** Cardiologists and the lead were shown a proposed decision (from the auto-label and its "
               "evidence) and accepted or rejected it. Reads were not blinded to the auto-label, so κ, PPV and NPV measure "
               "agreement of assisted reads and may be inflated by anchoring on the proposal.", ""]
+    if s.get("bulk_accepted_reads"):
+        L += [f"> **Bulk-accepted reads.** {s['bulk_accepted_reads']:,} reads were recorded by accepting every acceptable proposal "
+              "in one step (`accept-proposals`), under each cardiologist's own initials, without case-by-case review. For "
+              "those cases the adjudicated label equals the auto-label by construction, so PPV / NPV / κ and LVEF / CAC extraction "
+              "accuracy on them are not independent validation of the automatic labels and values.", ""]
     L += ["| Family | Cases | κ | PPV auto-confirmed | NPV auto-rejected | Lead-resolved | Indeterminate | Proposal accepted |",
           "|---|---|---|---|---|---|---|---|"]
     fmt = lambda v: "—" if v is None else f"{v:.2f}"  # noqa: E731
